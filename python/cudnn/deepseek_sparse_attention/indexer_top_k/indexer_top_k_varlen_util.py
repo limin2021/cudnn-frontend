@@ -409,10 +409,29 @@ class IndexerTopKKernelVarlen:
             if cutlass.const_expr(self.enable_multi_cta):
                 grid_dim_x, grid_dim_y, _ = cute.arch.grid_dim()
                 bidx_val, bidy_val, _ = cute.arch.block_idx()
-                buffer_row_id = bidx_val * grid_dim_y + bidy_val
-                buffer = extra_buffer[buffer_row_id, None, None]
+                buffer_row_id = cutlass.Int64(bidx_val) * cutlass.Int64(grid_dim_y) + cutlass.Int64(
+                    bidy_val
+                )
             else:
-                buffer = extra_buffer[bidx, None, None]
+                buffer_row_id = cutlass.Int64(bidx)
+
+            # Keep the row-base address calculation in 64-bit; layout indexing can lower
+            # the dynamic row stride product through a 32-bit intermediate.
+            row_offset_elems = buffer_row_id * cute.size(extra_buffer.stride[0])
+            row_offset_bytes = row_offset_elems * extra_buffer.element_type.width // 8
+            buffer_ptr = cute.make_ptr(
+                extra_buffer.element_type,
+                extra_buffer.iterator.toint() + row_offset_bytes,
+                extra_buffer.memspace,
+                assumed_align=extra_buffer.element_type.width // 8,
+            )
+            buffer = cute.make_tensor(
+                buffer_ptr,
+                cute.make_layout(
+                    (extra_buffer.shape[1], extra_buffer.shape[2]),
+                    stride=(extra_buffer.stride[1], extra_buffer.stride[2]),
+                ),
+            )
 
         # for initial scalar load part.
         row_ptr = score.iterator + row_start
@@ -442,7 +461,7 @@ class IndexerTopKKernelVarlen:
         idX = cute.make_identity_tensor((shape[0], aligned_size))
         input_ptr = input.iterator + vec_start
         input_addr_u64 = input_ptr.toint()
-        input_ptr_aligned = cute.make_ptr(self.dtype, input_addr_u64, assumed_align=align_bytes)
+        input_ptr_aligned = cute.make_ptr(self.dtype, input_addr_u64, input.memspace, assumed_align=align_bytes)
 
         input_tensor = cute.make_tensor(
             input_ptr_aligned,
@@ -452,7 +471,7 @@ class IndexerTopKKernelVarlen:
         # slice for CTAs
         gX, cX = [cute.local_tile(mT, tiler_mn, (bidx, None)) for mT in (input_tensor, idX)]
         # Note, we use gX_aligned here to avoid the alignment issue when the input is not aligned.
-        gX_aligned_ptr = cute.make_ptr(self.dtype, gX.iterator.toint(), assumed_align=align_bytes)
+        gX_aligned_ptr = cute.make_ptr(self.dtype, gX.iterator.toint(), gX.memspace, assumed_align=align_bytes)
         gX_aligned = cute.make_tensor(gX_aligned_ptr, cute.make_layout(gX.shape, stride=gX.stride))
 
         self.num_sub_tiles = gX.shape[2]
